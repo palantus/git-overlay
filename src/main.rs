@@ -131,7 +131,7 @@ impl Sandbox for RustUI {
         }
     }
 
-    fn view(&self) -> iced::Element<Message> {
+    fn view(&self) -> iced::Element<'_, Message> {
         let padding = Padding {
             top: 0.0,
             bottom: 0.0,

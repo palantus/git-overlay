@@ -7,6 +7,5 @@ edition = "2021"
 
 [dependencies]
 iced = "0.12.1"
-regex = "1.10.4"
 serde = {version = "1.0.198", features = ["derive"]}
 toml = "0.8.12"
