@@ -1,17 +1,20 @@
 #![windows_subsystem = "windows"]
 use std::path::Path;
-use std::process;
-use std::process::Command;
+use std::process::{self, Command as ProcessCommand};
+
+mod config;
+mod watcher;
 
 use config::{read_config, Config};
 use iced::{
-    widget::{button, column, row, text, Column, Container}, window, Padding, Sandbox, Settings, Theme
+    widget::{button, column, row, text, Column, Container},
+    window, Application, Command, Padding, Settings, Subscription, Theme,
 };
-mod config;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Refresh,
+    ReposRefreshed(Vec<Repo>),
     Quit,
     Lazygit(String),
 }
@@ -19,7 +22,7 @@ pub enum Message {
 fn main() -> iced::Result {
     let settings = Settings {
         window: window::Settings {
-            size: iced::Size::new(450.0,270.0),
+            size: iced::Size::new(450.0, 270.0),
             resizable: true,
             decorations: true,
             // position: window::Position::SpecificWith(())
@@ -30,7 +33,7 @@ fn main() -> iced::Result {
     RustUI::run(settings)
 }
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct Repo {
     pub name: String,
     pub branch: String,
@@ -41,29 +44,31 @@ struct RustUI {
     theme: Theme,
     config: Config,
     repos: Vec<Repo>,
+    watch_paths: Vec<std::path::PathBuf>,
+    refreshing: bool,
+    refresh_pending: bool,
 }
 
 impl RustUI {
-    fn refresh_repos(&mut self) {
-        let root = &self.config.rootpath;
-        self.repos = std::thread::scope(|scope| {
-            let tasks: Vec<_> = self.config
-                .repos
-                .iter()
-                .map(|repo| {
-                    let repo = repo.clone();
-                    let root = root.clone();
-                    scope.spawn(move || {
-                        let (branch, num_changes) = refresh_status(&root, &repo);
-                        Repo { name: repo, branch, num_changes }
-                    })
-                })
-                .collect();
-            tasks
-                .into_iter()
-                .map(|task| task.join().unwrap_or_default())
-                .collect()
+    fn request_refresh(&mut self) -> Command<Message> {
+        if self.refreshing {
+            self.refresh_pending = true;
+            return Command::none();
+        }
+
+        self.refreshing = true;
+        let root = self.config.rootpath.clone();
+        let repos = self.config.repos.clone();
+        let (sender, receiver) = iced::futures::channel::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let _ = sender.send(collect_repos(&root, &repos));
         });
+
+        Command::perform(
+            async move { receiver.await.unwrap_or_default() },
+            Message::ReposRefreshed,
+        )
     }
 
     fn open_lazygit(&mut self, repo: &str) {
@@ -71,28 +76,35 @@ impl RustUI {
         let path = path.join(repo);
 
         if cfg!(windows) {
-            let mut command = Command::new("cmd");
+            let mut command = ProcessCommand::new("cmd");
             command.args(&["/C", "start", "lazygit"]);
             command.current_dir(path);
             let _ = command.spawn();
         } else {
-            let _ = Command::new("lazygit").current_dir(path).spawn();
+            let _ = ProcessCommand::new("lazygit").current_dir(path).spawn();
         }
     }
 }
 
-
-impl Sandbox for RustUI {
+impl Application for RustUI {
+    type Executor = iced::executor::Default;
     type Message = Message;
+    type Theme = Theme;
+    type Flags = ();
 
-    fn new() -> Self {
+    fn new(_flags: ()) -> (Self, Command<Message>) {
         let config = read_config().expect("No config file found");
-        let repos = config
-            .clone()
+        let watch_paths = config
             .repos
-            .into_iter()
-            .map(|r| Repo {
-                name: r,
+            .iter()
+            .map(|repo| Path::new(&config.rootpath).join(repo))
+            .collect();
+        let repos = config
+            .repos
+            .iter()
+            .cloned()
+            .map(|name| Repo {
+                name,
                 branch: String::new(),
                 num_changes: 0,
             })
@@ -102,11 +114,12 @@ impl Sandbox for RustUI {
             theme: Theme::Dark,
             config,
             repos,
+            watch_paths,
+            refreshing: false,
+            refresh_pending: false,
         };
-
-        ui.refresh_repos();
-
-        return ui;
+        let command = ui.request_refresh();
+        (ui, command)
     }
 
     fn title(&self) -> String {
@@ -117,18 +130,31 @@ impl Sandbox for RustUI {
         self.theme.clone()
     }
 
-    fn update(&mut self, message: Self::Message) {
+    fn update(&mut self, message: Self::Message) -> Command<Message> {
         match message {
-            Message::Refresh => {
-                self.refresh_repos();
+            Message::Refresh => self.request_refresh(),
+            Message::ReposRefreshed(repos) => {
+                self.repos = repos;
+                self.refreshing = false;
+                if self.refresh_pending {
+                    self.refresh_pending = false;
+                    self.request_refresh()
+                } else {
+                    Command::none()
+                }
             }
             Message::Quit => {
                 process::exit(0);
             }
             Message::Lazygit(repo) => {
                 self.open_lazygit(&repo);
+                Command::none()
             }
         }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        watcher::subscription(self.watch_paths.clone()).map(|()| Message::Refresh)
     }
 
     fn view(&self) -> iced::Element<'_, Message> {
@@ -183,12 +209,40 @@ impl Sandbox for RustUI {
     }
 }
 
+fn collect_repos(root: &str, repos: &[String]) -> Vec<Repo> {
+    std::thread::scope(|scope| {
+        let tasks: Vec<_> = repos
+            .iter()
+            .map(|repo| {
+                let repo = repo.clone();
+                let root = root.to_owned();
+                scope.spawn(move || {
+                    let (branch, num_changes) = refresh_status(&root, &repo);
+                    Repo {
+                        name: repo,
+                        branch,
+                        num_changes,
+                    }
+                })
+            })
+            .collect();
+
+        tasks
+            .into_iter()
+            .map(|task| task.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 fn refresh_status(root: &str, repo: &str) -> (String, i32) {
     let path = Path::new(root).join(repo);
-    let mut command = Command::new("git");
-    command
-        .current_dir(path)
-        .args(["--no-optional-locks", "status", "--porcelain=v1", "--branch"]);
+    let mut command = ProcessCommand::new("git");
+    command.current_dir(path).args([
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "--branch",
+    ]);
 
     #[cfg(windows)]
     {
@@ -199,7 +253,9 @@ fn refresh_status(root: &str, repo: &str) -> (String, i32) {
 
     let output = command.output();
 
-    let Ok(output) = output else { return (String::new(), 0) };
+    let Ok(output) = output else {
+        return (String::new(), 0);
+    };
     if !output.status.success() {
         return (String::new(), 0);
     }
@@ -229,7 +285,10 @@ mod tests {
 
     #[test]
     fn parses_branch_and_changed_paths() {
-        assert_eq!(parse_status("## feature/update\n M one.rs\n?? two.rs\n"), ("feature/update".into(), 2));
+        assert_eq!(
+            parse_status("## feature/update\n M one.rs\n?? two.rs\n"),
+            ("feature/update".into(), 2)
+        );
     }
 
     #[test]
