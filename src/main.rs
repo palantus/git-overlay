@@ -75,12 +75,19 @@ impl RustUI {
         let path = Path::new(&self.config.rootpath);
         let path = path.join(repo);
 
-        if cfg!(windows) {
-            let mut command = ProcessCommand::new("cmd");
-            command.args(&["/C", "start", "lazygit"]);
-            command.current_dir(path);
-            let _ = command.spawn();
-        } else {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+            let _ = ProcessCommand::new("lazygit")
+                .current_dir(path)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn();
+        }
+
+        #[cfg(not(windows))]
+        {
             let _ = ProcessCommand::new("lazygit").current_dir(path).spawn();
         }
     }
