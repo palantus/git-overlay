@@ -1,5 +1,4 @@
 #![windows_subsystem = "windows"]
-use regex::Regex;
 use std::path::Path;
 use std::process;
 use std::process::Command;
@@ -46,19 +45,25 @@ struct RustUI {
 
 impl RustUI {
     fn refresh_repos(&mut self) {
-        self.repos = self
-            .config
-            .repos
-            .iter()
-            .map(|r| {
-                let (branch, num_changes) = refresh_status(&self.config.rootpath, &r);
-                return Repo {
-                    name: r.into(),
-                    branch,
-                    num_changes,
-                };
-            })
-            .collect();
+        let root = &self.config.rootpath;
+        self.repos = std::thread::scope(|scope| {
+            let tasks: Vec<_> = self.config
+                .repos
+                .iter()
+                .map(|repo| {
+                    let repo = repo.clone();
+                    let root = root.clone();
+                    scope.spawn(move || {
+                        let (branch, num_changes) = refresh_status(&root, &repo);
+                        Repo { name: repo, branch, num_changes }
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap_or_default())
+                .collect()
+        });
     }
 
     fn open_lazygit(&mut self, repo: &str) {
@@ -178,24 +183,49 @@ impl Sandbox for RustUI {
     }
 }
 
-fn refresh_status(root: &String, repo: &String) -> (String, i32) {
-    let path = Path::new(&root);
-    let path = path.join(&repo);
+fn refresh_status(root: &str, repo: &str) -> (String, i32) {
+    let path = Path::new(root).join(repo);
     let output = Command::new("git")
         .current_dir(path)
-        .arg("status")
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "--branch"])
         .output()
-        .expect("failed to execute process");
+        ;
 
-    let output = String::from_utf8_lossy(&output.stdout);
+    let Ok(output) = output else { return (String::new(), 0) };
+    if !output.status.success() {
+        return (String::new(), 0);
+    }
+    parse_status(&String::from_utf8_lossy(&output.stdout))
+}
 
-    let num_changes = output.matches("\t").count();
+fn parse_status(output: &str) -> (String, i32) {
+    let mut lines = output.lines();
+    let branch = lines
+        .next()
+        .and_then(|line| line.strip_prefix("## "))
+        .unwrap_or_default()
+        .split("...")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let num_changes = lines.filter(|line| !line.is_empty()).count() as i32;
+    (branch, num_changes)
+}
 
-    let re = Regex::new(r"branch (?<branch>\w+)").unwrap();
-    let branch = &re.captures(&output).unwrap()["branch"];
+#[cfg(test)]
+mod tests {
+    use super::parse_status;
 
-    (
-        branch.to_owned(),
-        num_changes.try_into().unwrap_or_default(),
-    )
+    #[test]
+    fn parses_branch_and_changed_paths() {
+        assert_eq!(parse_status("## feature/update\n M one.rs\n?? two.rs\n"), ("feature/update".into(), 2));
+    }
+
+    #[test]
+    fn handles_detached_head_and_clean_repo() {
+        assert_eq!(parse_status("## HEAD (no branch)\n"), ("HEAD".into(), 0));
+    }
 }
