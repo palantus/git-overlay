@@ -185,11 +185,19 @@ impl Sandbox for RustUI {
 
 fn refresh_status(root: &str, repo: &str) -> (String, i32) {
     let path = Path::new(root).join(repo);
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(path)
-        .args(["--no-optional-locks", "status", "--porcelain=v1", "--branch"])
-        .output()
-        ;
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "--branch"]);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command.output();
 
     let Ok(output) = output else { return (String::new(), 0) };
     if !output.status.success() {
